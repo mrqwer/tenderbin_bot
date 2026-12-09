@@ -9,6 +9,11 @@ Telegram bot for TenderTap customers.
   a message about direct-match lots that have just appeared. The cursor is
   kept in memory, so lots that appear while the bot is down wait for the
   next digest.
+- **Opening alerts**: the moment a lot on the kanban starts taking
+  applications (`core.lots.start_date`), every unmuted chat of the company gets
+  «Приём заявок открыт» with a button to the platform — at any hour, within a
+  second or two. The user files the application by hand. The cursor is kept in
+  memory, so an opening that happens while the bot is down is not announced.
 - **Menu with buttons**: new lots of the last day, the whole feed and the
   kanban deadlines as paged lists, the company's numbers, settings (notifications
   on/off, unlink the chat), help.

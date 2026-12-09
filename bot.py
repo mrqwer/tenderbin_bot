@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import time
 import urllib.error
@@ -25,6 +26,7 @@ SITE_URL = os.getenv("SITE_URL", "https://tendertap.kz")
 LINK_TTL = 15 * 60       # seconds a link from the site stays valid
 QUIET_HOUR = 21          # Almaty time: no alerts from this hour until the next digest
 ALERT_MINUTES = 30       # how often new direct matches are looked for
+LONG_POLL = 50           # seconds one getUpdates call waits; shorter when a kanban lot is about to open
 SOON_HOURS = 48          # a kanban lot closing within this is "soon"
 MAX_LOTS = 5             # lots listed per section; the rest are counted
 
@@ -97,6 +99,27 @@ SELECT l.name, l.price, l.end_date, l.url, l.organizer_name, NULL, NULL
  ORDER BY l.end_date
 """
 
+# Kanban lots whose application window opened in (since, now], one row per
+# unmuted chat of the company. The lot columns are the same as in KANBAN.
+OPENED = """
+SELECT c.chat_id, l.name, l.price, l.end_date, l.url, l.organizer_name, NULL, NULL
+  FROM core.kanban_cards kc
+  JOIN core.lots l ON l.id = kc.lot_id
+  JOIN core.users u ON u.company_id = kc.company_id AND u.is_active
+  JOIN bot.chats c ON c.user_id = u.id AND NOT c.muted
+ WHERE l.start_date > %(since)s AND l.start_date <= %(now)s
+   AND (l.end_date IS NULL OR l.end_date > %(now)s)
+   AND NOT EXISTS (SELECT 1 FROM core.kanban_outcomes ko
+                    WHERE ko.company_id = kc.company_id AND ko.lot_id = kc.lot_id)
+ ORDER BY l.start_date
+"""
+
+NEXT_OPENING = """
+SELECT min(l.start_date) FROM core.kanban_cards kc
+  JOIN core.lots l ON l.id = kc.lot_id
+ WHERE l.start_date > %(now)s
+"""
+
 
 def _rows(conn, sql: str, **params) -> list:
     cur = conn.cursor()
@@ -114,6 +137,15 @@ def feed_lots(conn, company_id: int) -> list:
 
 def kanban_lots(conn, company_id: int, hours: int | None) -> list:
     return _rows(conn, KANBAN, company=company_id, hours=hours)
+
+
+def poll_seconds(conn, now: datetime) -> int:
+    """How long the next long poll may last: it must end when the nearest
+    kanban lot opens, so the opening message is not up to 50 s late."""
+    nearest = _rows(conn, NEXT_OPENING, now=now)[0][0]
+    if nearest is None:
+        return LONG_POLL
+    return max(1, min(LONG_POLL, math.ceil((nearest - now).total_seconds())))
 
 
 def company_name(conn, company_id: int) -> str:
@@ -189,6 +221,12 @@ def alert_text(new: list, now: datetime | None = None) -> str:
     if len(new) > MAX_LOTS:
         text += f"\n\n…и ещё {len(new) - MAX_LOTS}, смотрите по кнопке ниже"
     return text
+
+
+def opened_text(row, now: datetime | None = None) -> str:
+    """The message at the moment a kanban lot starts taking applications."""
+    return ("🟢 <b>Приём заявок открыт</b>\n\n" + lot_block(1, row, now)
+            + "\n\nПодайте заявку на площадке, потом отметьте результат в TenderTap.")
 
 
 HELP = """<b>Что умеет бот</b>
@@ -476,6 +514,18 @@ def send_alerts(conn, tg: Telegram, since: datetime, now: datetime | None = None
     return sent
 
 
+def send_openings(conn, tg: Telegram, since: datetime, now: datetime) -> int:
+    """Kanban lots that started taking applications after `since`: a message
+    with a button to the platform, at any hour — the user put the lot to work."""
+    sent = 0
+    for chat_id, *row in _rows(conn, OPENED, since=since, now=now):
+        url = row[3]
+        keyboard = _kb([("📝 Подать заявку на площадке", url)]) if url and url.startswith("http") else None
+        if tg.send(chat_id, opened_text(row, now), keyboard):
+            sent += 1
+    return sent
+
+
 def main() -> None:
     import psycopg
 
@@ -495,10 +545,19 @@ def main() -> None:
     # bot is down are not alerted (the next digest still lists them); a column
     # in bot.chats if that matters.
     alerted = datetime.now(timezone.utc)
+    # ponytail: same for the opening cursor — an opening that happens while the
+    # bot is down is not announced; and the moment is start_date from the
+    # parsers, not the platform's live status.
+    opened = alerted
     while True:
         try:
             with psycopg.connect(dsn) as conn:
                 while True:
+                    now = datetime.now(timezone.utc)
+                    sent = send_openings(conn, tg, opened, now)
+                    opened = now
+                    if sent:
+                        logger.info("opening sent to %s chats", sent)
                     sent = send_digests(conn, tg)
                     if sent:
                         logger.info("digest sent to %s chats", sent)
@@ -508,7 +567,9 @@ def main() -> None:
                         alerted = now
                         if sent:
                             logger.info("alert sent to %s chats", sent)
-                    updates = tg.call("getUpdates", http_timeout=60, offset=offset, timeout=50,
+                    wait = poll_seconds(conn, datetime.now(timezone.utc))
+                    conn.rollback()  # no transaction stays open across the long poll
+                    updates = tg.call("getUpdates", http_timeout=60, offset=offset, timeout=wait,
                                       allowed_updates='["message","callback_query"]')
                     for update in updates.get("result", []):
                         offset = update["update_id"] + 1

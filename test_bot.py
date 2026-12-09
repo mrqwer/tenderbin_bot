@@ -88,3 +88,26 @@ def test_alerts_go_by_day_only_and_start_from_the_later_of_cursor_and_digest(mon
     assert asked[0] == (1, digest)
     # 23:00 Almaty: silence.
     assert bot.send_alerts(None, Tg(), since, day + timedelta(hours=11)) == 0
+
+
+def test_opening_goes_to_every_chat_with_a_button_and_the_poll_ends_at_the_next_opening(monkeypatch):
+    now = datetime(2026, 12, 8, 4, 0, tzinfo=timezone.utc)
+    row = ("Технадзор <b>", 8_746_332, now + timedelta(days=3), "https://x/1", "ГУ «Отдел строительства»", None, None)
+    asked, sent = [], []
+    monkeypatch.setattr(bot, "_rows", lambda conn, sql, **p: asked.append(p) or [(10, *row), (11, *row[:3], None, *row[4:])])
+
+    class Tg:
+        def send(self, chat_id, text, keyboard=None):
+            sent.append((chat_id, text, keyboard))
+            return True
+
+    since = now - timedelta(seconds=40)
+    assert bot.send_openings(None, Tg(), since, now) == 2 and asked == [{"since": since, "now": now}]
+    assert "🟢 <b>Приём заявок открыт</b>" in sent[0][1] and "Технадзор &lt;b&gt;" in sent[0][1]
+    assert json.loads(sent[0][2])["inline_keyboard"][0][0]["url"] == "https://x/1"
+    assert sent[1][2] is None                                    # a lot without a link: no button
+
+    for nearest, seconds in ((None, bot.LONG_POLL), (now + timedelta(hours=2), bot.LONG_POLL),
+                             (now + timedelta(seconds=7, milliseconds=300), 8), (now + timedelta(milliseconds=200), 1)):
+        monkeypatch.setattr(bot, "_rows", lambda conn, sql, n=nearest, **p: [(n,)])
+        assert bot.poll_seconds(None, now) == seconds
