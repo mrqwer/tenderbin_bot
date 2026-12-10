@@ -111,3 +111,25 @@ def test_opening_goes_to_every_chat_with_a_button_and_the_poll_ends_at_the_next_
                              (now + timedelta(seconds=7, milliseconds=300), 8), (now + timedelta(milliseconds=200), 1)):
         monkeypatch.setattr(bot, "_rows", lambda conn, sql, n=nearest, **p: [(n,)])
         assert bot.poll_seconds(None, now) == seconds
+
+
+def test_a_reset_connection_is_retried_and_then_reported_not_raised(monkeypatch):
+    import io
+    import urllib.error
+    monkeypatch.setattr(bot, "NET_PAUSE", 0)
+    tries = []
+
+    def flaky(url, data, timeout):
+        tries.append(url)
+        if len(tries) < 3:
+            raise urllib.error.URLError(ConnectionResetError(104, "Connection reset by peer"))
+        return io.BytesIO(b'{"ok": true}')
+
+    monkeypatch.setattr(bot.urllib.request, "urlopen", flaky)
+    assert bot.Telegram("x").call("sendMessage", chat_id=1) == {"ok": True} and len(tries) == 3
+
+    tries.clear()
+    monkeypatch.setattr(bot.urllib.request, "urlopen", lambda *a, **k: tries.append(1) or (_ for _ in ()).throw(TimeoutError("read timed out")))
+    answer = bot.Telegram("x").call("getUpdates")
+    assert answer["ok"] is False and "timed out" in answer["description"] and len(tries) == bot.NET_ATTEMPTS
+    assert bot.Telegram("x").send(1, "привет") is False          # a failed send is logged, not raised

@@ -27,6 +27,8 @@ LINK_TTL = 15 * 60       # seconds a link from the site stays valid
 QUIET_HOUR = 21          # Almaty time: no alerts from this hour until the next digest
 ALERT_MINUTES = 30       # how often new direct matches are looked for
 LONG_POLL = 50           # seconds one getUpdates call waits; shorter when a kanban lot is about to open
+NET_ATTEMPTS = 3         # tries of one Telegram call on a network error
+NET_PAUSE = 1            # seconds before the 2nd try, twice that before the 3rd
 SOON_HOURS = 48          # a kanban lot closing within this is "soon"
 MAX_LOTS = 5             # lots listed per section; the rest are counted
 
@@ -293,12 +295,22 @@ class Telegram:
 
     def call(self, method: str, http_timeout: int = 30, **params) -> dict:
         data = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None}).encode()
-        try:
-            with urllib.request.urlopen(self.base + method, data, timeout=http_timeout) as r:
-                return json.load(r)
-        except urllib.error.HTTPError as exc:
-            # 403: the user blocked the bot. The body says why; the URL holds the token.
-            return json.load(exc)
+        # Telegram resets the connection about once an hour. Retried here, so a
+        # reset neither drops a message nor tears down the database connection.
+        # ponytail: a reset after Telegram took the message sends it twice; rare, and better than none.
+        for attempt in range(NET_ATTEMPTS):
+            try:
+                with urllib.request.urlopen(self.base + method, data, timeout=http_timeout) as r:
+                    return json.load(r)
+            except urllib.error.HTTPError as exc:
+                # 403: the user blocked the bot. The body says why; the URL holds the token.
+                return json.load(exc)
+            except (urllib.error.URLError, OSError) as exc:  # reset, timeout, DNS
+                error = exc
+                if attempt < NET_ATTEMPTS - 1:
+                    time.sleep(NET_PAUSE * (attempt + 1))
+        logger.warning("%s: network: %s", method, error)
+        return {"ok": False, "description": f"network: {error}"}
 
     def upload(self, method: str, field: str, path: str, **params) -> dict:
         """A call with one file attached (multipart/form-data)."""
